@@ -71,6 +71,44 @@ npm run dev
 | 批量审核 | `batch` | 批量审核 | 批次编号、合同数量、审核进度 |
 | 审核报告 | `report` | 审核报告 | 报告编号、合同编号、风险汇总 |
 
+## 批量送审工作流
+
+`/batch` 是新增的专用批量送审工作台，支持多选可评估合同并按页、按段落逐条推进；原通用批次台账仍保留在 `/batch-ledger` 和 `/api/batch`。
+
+身份与去重规则：
+
+- 批次用 `batch_key` 和提交载荷哈希识别，完全相同的批次重放只返回原申请。
+- 合同用 `contract_key` 区分；原件页用 `(page_key, version)` 区分首次提交、续页和更正版。
+- 段落稳定身份为 `batch_key::contract_key::page_key::paragraph_key::version`，并生成确定性条款编号 `CL-...`。
+- 完整合同在受理后直接登记条款；缺页合同只建立待续交任务并暂缓该合同，不提前发送其页段。
+- 同一来源页重复到达时记录重复页并忽略；乙补交第二页只更新乙的资格，不改变甲的条款身份。
+- 中断后以条款抽取模块中实际存在的 `clause_uid` 或确定性 `条款编号` 为准找回回执；已登记条款继续使用原数据库 ID 进入确认等后续动作。
+- 更正页使用新的 `version` 生成新段落任务和条款回执；更正前条款原文保留，早期批次重放仍指向原件版本。
+
+专用接口前缀为 `/api/batch-review`：
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /demo-scenario` | 获取甲完整、乙缺页、丙重复页及补件/更正材料 |
+| `GET /batches`、`GET /batches/{batch_key}` | 批次和合同/页面/段落回执快照 |
+| `POST /batches` | 提交批次材料；相同 `batch_key` 与相同载荷幂等重放 |
+| `POST /batches/{batch_key}/recover` | 重启后从条款登记入口对账并恢复批次 |
+| `POST /batches/{batch_key}/replay` | 按持久化的原始载荷重放批次 |
+| `POST /batches/{batch_key}/process` | 多选合同后按 `next`（每合同下一段）或 `all` 逐条登记 |
+| `POST /batches/{batch_key}/contracts/{contract_key}/supplements` | 补交缺页 |
+| `POST /batches/{batch_key}/contracts/{contract_key}/corrections` | 登记新版本更正页 |
+| `POST /paragraphs/{task_id}/register` | 登记单个段落并写回批次回执 |
+
+验收与回归：
+
+```bash
+cd backend
+.venv/bin/pytest -q
+.venv/bin/python scripts/accept_batch_workflow.py
+```
+
+端到端脚本会使用独立 SQLite 数据库启动真实 FastAPI 服务，执行“第一批查看就绪/待续交/去重 → 第二批制造条款已登记但回执丢失并重启 → 恢复 → 并发重放和乙补页 → 办理甲、乙 → 更正甲第二页并重放”的完整链路；当前为 31 项检查全部通过。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。

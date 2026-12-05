@@ -2,12 +2,21 @@
 
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import sqlite3
 
 from app.seed import SEED_ROWS
+
+
+@dataclass
+class _TransactionState:
+    """A SQLite write transaction and the module JSON snapshots held in it."""
+
+    db: sqlite3.Connection
+    records: dict[str, list[dict]] = field(default_factory=dict)
 
 
 class Store:
@@ -32,16 +41,26 @@ class Store:
 
     @contextmanager
     def edit(self, module):
+        # Reuse an outer transaction so a service can update one module and
+        # its cross-module side effects atomically (for example clause + risk).
+        current = self.active.get()
+        if current is not None:
+            if module not in current.records:
+                current.records[module] = self.read(current.db, module)
+            yield current.records[module]
+            return
+
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            state = _TransactionState(db, {module: self.read(db, module)})
+            token = self.active.set(state)
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield state.records[module]
+                for name, records in state.records.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(records, ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -56,10 +75,11 @@ class Store:
         return sorted(SEED_ROWS)
 
     def rows(self, module):
-        active = self.active.get()
-        if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+        state = self.active.get()
+        if state is not None:
+            if module not in state.records:
+                state.records[module] = self.read(state.db, module)
+            return state.records[module]
         with closing(self.connect()) as db:
             return self.read(db, module)
 
